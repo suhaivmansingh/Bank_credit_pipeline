@@ -1,0 +1,15 @@
+# Dashboard image libraries.
+# The ML libraries MUST match the Airflow image's versions exactly: the dashboard loads the
+# model file that Airflow trained (models/credit_model.joblib), and a saved model only
+# loads reliably with the same library versions it was created with.
+streamlit==1.69.0       # the web app framework
+plotly==7.3.0           # interactive charts (hover, zoom)
+pandas==3.1.2
+numpy==2.5.5
+scipy==1.18.1
+scikit-learn==1.10.0
+xgboost-cpu==3.5.0
+shap==0.54.1
+joblib==1.6.0
+SQLAlchemy==2.0.59      # database toolkit used by pandas.read_sql
+psycopg[binary]==3.3.11 # PostgreSQL driver

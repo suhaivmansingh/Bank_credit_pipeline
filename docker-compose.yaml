@@ -11,7 +11,7 @@
 #                                     dag-processor, worker, triggerer, init, (flower)
 #   This setup   (LocalExecutor):     postgres, api-server, scheduler, dag-processor,
 #                                     triggerer, init
-#   + our own:                        warehouse (bank data PostgreSQL)
+#   + our own:                        warehouse (bank data PostgreSQL), dashboard (Streamlit)
 #
 # Why: CeleryExecutor spreads tasks over many machines and needs Redis + worker
 # containers. On one machine, LocalExecutor runs tasks inside the scheduler container.
@@ -21,7 +21,8 @@
 # Start:  docker compose up airflow-init     (first time only)
 #         docker compose up -d
 # Stop:   docker compose down
-# UI:     http://localhost:8080   (login: airflow / airflow)
+# UI:     http://localhost:8080   (Airflow, login: airflow / airflow)
+#         http://localhost:8501   (Dashboard)
 # =====================================================================================
 
 # -------------------------------------------------------------------------------------
@@ -200,6 +201,38 @@ services:
         condition: service_completed_successfully
 
   # REMOVED: airflow-worker (Celery worker — LocalExecutor runs tasks in the scheduler)
+
+  # -----------------------------------------------------------------------------------
+  # ADDED (Phase 6): the DASHBOARD — Streamlit web app at http://localhost:8501
+  # Its own small image (dashboard/Dockerfile): Python + Streamlit + ML libraries, no
+  # Airflow/Java/Spark. It only READS the warehouse and the saved models.
+  # -----------------------------------------------------------------------------------
+  dashboard:
+    build: ./dashboard
+    image: bank-credit-dashboard:1.0
+    env_file:
+      - ${ENV_FILE_PATH:-.env}          # WAREHOUSE_USER / _PASSWORD / _DB
+    environment:
+      WAREHOUSE_HOST: warehouse         # inside Docker the warehouse is reached by service name
+      WAREHOUSE_PORT: "5432"
+      BANK_MODELS_DIR: /app/models
+    working_dir: /app/dashboard        # Streamlit reads .streamlit/config.toml from here
+    volumes:
+      - ./dashboard:/app/dashboard      # app code: edits appear on page refresh, no rebuild
+      - ./src:/app/src:ro               # shared ML code (decision policy, features) - read-only
+      - ./models:/app/models:ro         # trained models - read-only
+    ports:
+      - "8501:8501"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      warehouse:
+        condition: service_healthy
 
   # -----------------------------------------------------------------------------------
   # Triggerer: efficiently handles "deferrable" tasks that wait for external events.

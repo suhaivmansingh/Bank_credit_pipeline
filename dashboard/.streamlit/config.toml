@@ -1,0 +1,32 @@
+# Streamlit settings for this app
+# ---------------------------------------------------------------------
+# Design: layered surfaces
+#   page        soft cool off-white  #F4F6F9  (calm, trustworthy; easier on the eyes than pure white)
+#   cards       white                          (every KPI and chart sits on its own card)
+#   sidebar     white with a border            (controls separated from content)
+#   charts      white (inside cards)           (the chart palette is validated against white)
+#   text        near-black navy      #1A1F2B
+# ---------------------------------------------------------------------
+[theme]
+base = "light"
+primaryColor = "#257de0"                  # same blue as the charts' first colour
+backgroundColor = "#f4f6f9"               # page
+secondaryBackgroundColor = "#eef2f7"      # input fields, tags
+textColor = "#1a1f2b"
+borderColor = "#dde3ea"                   # hairline borders on cards and inputs
+showWidgetBorder = true
+showSidebarBorder = true
+baseRadius = "0.6rem"
+metricValueFontSize = "1.8rem"            # KPI numbers: confident but not shouting
+dataframeHeaderBackgroundColor = "#f4f6f9"
+
+[theme.sidebar]
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f4f6f9"
+
+[server]
+runOnSave = true               # reload the page automatically when the code changes
+headless = true                # don't try to open a browser inside the container
+
+[browser]
+gatherUsageStats = false
