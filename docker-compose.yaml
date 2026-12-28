@@ -1,0 +1,344 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements.
+# Licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0
+#
+# =====================================================================================
+# Bank Credit Pipeline — Airflow 3.4.1 with LocalExecutor
+# -------------------------------------------------------------------------------------
+# Based on the official Airflow docker-compose.yaml (version 3.4.1), simplified for a
+# single laptop. Changes from the official file are marked "CHANGED" or "REMOVED".
+#
+#   Official setup (CeleryExecutor):  postgres, redis, api-server, scheduler,
+#                                     dag-processor, worker, triggerer, init, (flower)
+#   This setup   (LocalExecutor):     postgres, api-server, scheduler, dag-processor,
+#                                     triggerer, init
+#   + our own:                        warehouse (bank data PostgreSQL)
+#
+# Why: CeleryExecutor spreads tasks over many machines and needs Redis + worker
+# containers. On one machine, LocalExecutor runs tasks inside the scheduler container.
+# Same Airflow, fewer containers, less RAM.
+#
+# Build:  docker compose build              (after changing Dockerfile/requirements.txt)
+# Start:  docker compose up airflow-init     (first time only)
+#         docker compose up -d
+# Stop:   docker compose down
+# UI:     http://localhost:8080   (login: airflow / airflow)
+# =====================================================================================
+
+# -------------------------------------------------------------------------------------
+# Shared settings. "&airflow-common" defines a reusable block (a YAML "anchor");
+# every Airflow service below copies it with "<<: *airflow-common".
+# -------------------------------------------------------------------------------------
+x-airflow-common:
+  &airflow-common
+  # CHANGED (Step 3.4): build OUR image from the Dockerfile in this folder
+  # (official Airflow 3.4.1 + Java 21 + JDBC driver + PySpark + ML libraries)
+  # and give it a name, so all Airflow services reuse the same built image.
+  build: .
+  image: bank-credit-airflow:3.4.1
+  env_file:
+    - ${ENV_FILE_PATH:-.env}          # secrets and settings come from the .env file
+  environment:
+    &airflow-common-env
+    # CHANGED: LocalExecutor instead of CeleryExecutor
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    # Login system for the UI (creates the airflow/airflow user via airflow-init)
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    # Where Airflow's own metadata database lives (the "postgres" service below)
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg://airflow:airflow@postgres/airflow
+    # REMOVED: AIRFLOW__CELERY__RESULT_BACKEND and AIRFLOW__CELERY__BROKER_URL (Celery only)
+    # Key used to encrypt passwords stored in Connections (set in .env)
+    AIRFLOW__CORE__FERNET_KEY: ${FERNET_KEY}
+    # New DAGs start paused, so nothing runs until you switch it on in the UI
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    # CHANGED: no example DAGs. The official file loads ~80 of them, which clutter the UI
+    # and slow down parsing. We write our own learning DAG in Step 3.3.
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    # Airflow 3: running tasks report back to the API server through this address
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: 'http://airflow-apiserver:8080/execution/'
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW__API_AUTH__JWT_SECRET:-airflow_jwt_secret}
+    AIRFLOW__API_AUTH__JWT_ISSUER: ${AIRFLOW__API_AUTH__JWT_ISSUER:-airflow}
+    # Lets Docker check that the scheduler is alive
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+    # Quick way to add pip packages at start-up. Only for quick tests; we use a proper
+    # image instead (Step 3.4), so this stays empty.
+    _PIP_ADDITIONAL_REQUIREMENTS: ${_PIP_ADDITIONAL_REQUIREMENTS:-}
+    AIRFLOW_CONFIG: '/opt/airflow/config/airflow.cfg'
+    # ADDED (Step 3.5): Airflow Connection to the bank data warehouse.
+    # Any variable named AIRFLOW_CONN_<ID> becomes a Connection with id <id>
+    # -> here: "bank_warehouse". Values come from .env, so no password is in this file.
+    # (Connections defined this way work in tasks but are not listed in the UI.)
+    AIRFLOW_CONN_BANK_WAREHOUSE: '{"conn_type": "postgres", "host": "warehouse", "port": 5432, "login": "${WAREHOUSE_USER}", "password": "${WAREHOUSE_PASSWORD}", "schema": "${WAREHOUSE_DB}"}'
+    # ADDED (Step 3.4): lets DAGs import our code, e.g. "from common.spark import get_spark"
+    PYTHONPATH: /opt/airflow/src
+  # Folders shared between your Windows disk and the containers ("bind mounts").
+  # Left side = your project folder, right side = path inside the container.
+  # Edit a DAG in VS Code -> Airflow sees the change immediately.
+  volumes:
+    - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
+    - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs
+    - ${AIRFLOW_PROJ_DIR:-.}/config:/opt/airflow/config
+    - ${AIRFLOW_PROJ_DIR:-.}/plugins:/opt/airflow/plugins
+    # ADDED (Step 3.4): our pipeline code, the dataset, and saved ML models
+    - ${AIRFLOW_PROJ_DIR:-.}/src:/opt/airflow/src
+    - ${AIRFLOW_PROJ_DIR:-.}/data:/opt/airflow/data
+    - ${AIRFLOW_PROJ_DIR:-.}/models:/opt/airflow/models
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on:
+    &airflow-common-depends-on
+    # REMOVED: redis dependency
+    postgres:
+      condition: service_healthy        # wait until the metadata database is ready
+    warehouse:
+      condition: service_healthy        # ADDED: and the bank data warehouse
+
+services:
+  # -----------------------------------------------------------------------------------
+  # Airflow's metadata database (its "logbook"). NOT our bank data — the bank data
+  # warehouse is a separate Postgres added in Step 3.5.
+  # -----------------------------------------------------------------------------------
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      # A named Docker volume: the database survives "docker compose down"
+      - postgres-db-volume:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+
+  # REMOVED: redis (message broker, only needed by CeleryExecutor)
+
+  # -----------------------------------------------------------------------------------
+  # ADDED (Step 3.5): the BANK DATA WAREHOUSE — a second, separate PostgreSQL.
+  # Holds our data in three schemas: raw -> staging -> analytics.
+  # Kept apart from Airflow's metadata database so the tool and the data never mix.
+  # -----------------------------------------------------------------------------------
+  warehouse:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${WAREHOUSE_USER}
+      POSTGRES_PASSWORD: ${WAREHOUSE_PASSWORD}
+      POSTGRES_DB: ${WAREHOUSE_DB}
+    volumes:
+      # Its own named volume: data survives "docker compose down"
+      - warehouse-db-volume:/var/lib/postgresql/data
+      # SQL files in this folder run automatically on the FIRST start (empty volume)
+      # -> creates the raw / staging / analytics schemas
+      - ./warehouse/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      # Published so you can browse tables from VS Code (SQLTools) at localhost:5433.
+      # 5433 on your machine (not 5432) avoids clashing with any local PostgreSQL install.
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${WAREHOUSE_USER} -d ${WAREHOUSE_DB}"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+
+  # -----------------------------------------------------------------------------------
+  # API server: the web UI + REST API, at http://localhost:8080
+  # -----------------------------------------------------------------------------------
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "8080:8080"                     # your machine's port : container's port
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # -----------------------------------------------------------------------------------
+  # Scheduler: decides which tasks are ready. With LocalExecutor it also RUNS them,
+  # so this container is where our ETL and Spark code will execute.
+  # -----------------------------------------------------------------------------------
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # -----------------------------------------------------------------------------------
+  # DAG processor: reads the files in dags/ and stores their structure in the database
+  # -----------------------------------------------------------------------------------
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # REMOVED: airflow-worker (Celery worker — LocalExecutor runs tasks in the scheduler)
+
+  # -----------------------------------------------------------------------------------
+  # Triggerer: efficiently handles "deferrable" tasks that wait for external events.
+  # Our pipeline doesn't use them, but the UI's Health panel expects a triggerer and
+  # shows a red badge without it — so it is kept for a clean, all-green dashboard.
+  # -----------------------------------------------------------------------------------
+  airflow-triggerer:
+    <<: *airflow-common
+    command: triggerer
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type TriggererJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # -----------------------------------------------------------------------------------
+  # One-time setup: checks resources, creates folders, creates/upgrades the metadata
+  # database, and creates the UI login user. Runs, finishes, and exits.
+  # -----------------------------------------------------------------------------------
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    # yamllint disable rule:line-length
+    command:
+      - -c
+      - |
+        if [[ -z "${AIRFLOW_UID}" ]]; then
+          echo
+          echo -e "\033[1;33mWARNING!!!: AIRFLOW_UID not set!\e[0m"
+          echo "If you are on Linux, you SHOULD follow the instructions below to set "
+          echo "AIRFLOW_UID environment variable, otherwise files will be owned by root."
+          echo "For other operating systems you can get rid of the warning with manually created .env file:"
+          echo "    See: https://airflow.apache.org/docs/apache-airflow/stable/howto/docker-compose/index.html#setting-the-right-airflow-user"
+          echo
+          export AIRFLOW_UID=$$(id -u)
+        fi
+        one_meg=1048576
+        mem_available=$$(($$(getconf _PHYS_PAGES) * $$(getconf PAGE_SIZE) / one_meg))
+        cpus_available=$$(grep -cE 'cpu[0-9]+' /proc/stat)
+        disk_available=$$(df / | tail -1 | awk '{print $$4}')
+        warning_resources="false"
+        if (( mem_available < 4000 )) ; then
+          echo
+          echo -e "\033[1;33mWARNING!!!: Not enough memory available for Docker.\e[0m"
+          echo "At least 4GB of memory required. You have $$(numfmt --to iec $$((mem_available * one_meg)))"
+          echo
+          warning_resources="true"
+        fi
+        if (( cpus_available < 2 )); then
+          echo
+          echo -e "\033[1;33mWARNING!!!: Not enough CPUS available for Docker.\e[0m"
+          echo "At least 2 CPUs recommended. You have $${cpus_available}"
+          echo
+          warning_resources="true"
+        fi
+        if (( disk_available < one_meg * 10 )); then
+          echo
+          echo -e "\033[1;33mWARNING!!!: Not enough Disk space available for Docker.\e[0m"
+          echo "At least 10 GBs recommended. You have $$(numfmt --to iec $$((disk_available * 1024 )))"
+          echo
+          warning_resources="true"
+        fi
+        if [[ $${warning_resources} == "true" ]]; then
+          echo
+          echo -e "\033[1;33mWARNING!!!: You have not enough resources to run Airflow (see above)!\e[0m"
+          echo "Please follow the instructions to increase amount of resources available:"
+          echo "   https://airflow.apache.org/docs/apache-airflow/stable/howto/docker-compose/index.html#before-you-begin"
+          echo
+        fi
+        echo
+        echo "Creating missing opt dirs if missing:"
+        echo
+        mkdir -v -p /opt/airflow/{logs,dags,plugins,config}
+        echo
+        echo "Airflow version:"
+        /entrypoint airflow version
+        echo
+        echo "Files in shared volumes:"
+        echo
+        ls -la /opt/airflow/{logs,dags,plugins,config}
+        echo
+        echo "Running airflow config list to create default config file if missing."
+        echo
+        /entrypoint airflow config list >/dev/null
+        echo
+        echo "Files in shared volumes:"
+        echo
+        ls -la /opt/airflow/{logs,dags,plugins,config}
+        echo
+        echo "Change ownership of files in /opt/airflow to ${AIRFLOW_UID:-50000}:0"
+        echo
+        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/
+        echo
+        echo "Change ownership of files in shared volumes to ${AIRFLOW_UID:-50000}:0"
+        echo
+        chown -v -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/{logs,dags,plugins,config}
+        echo
+        echo "Files in shared volumes:"
+        echo
+        ls -la /opt/airflow/{logs,dags,plugins,config}
+
+    # yamllint enable rule:line-length
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: 'true'               # create / upgrade the metadata database
+      _AIRFLOW_WWW_USER_CREATE: 'true'          # create the UI login user
+      _AIRFLOW_WWW_USER_USERNAME: ${_AIRFLOW_WWW_USER_USERNAME:-airflow}
+      _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:-airflow}
+      _PIP_ADDITIONAL_REQUIREMENTS: ''
+    user: "0:0"
+
+  # -----------------------------------------------------------------------------------
+  # Optional helper for running Airflow commands, e.g.:
+  #   docker compose run --rm airflow-cli airflow dags list
+  # Only starts when asked for ("profiles: debug"), never with "docker compose up".
+  # -----------------------------------------------------------------------------------
+  airflow-cli:
+    <<: *airflow-common
+    profiles:
+      - debug
+    environment:
+      <<: *airflow-common-env
+      CONNECTION_CHECK_MAX_COUNT: "0"
+    # Workaround for entrypoint issue. See: https://github.com/apache/airflow/issues/16252
+    command:
+      - bash
+      - -c
+      - airflow
+    depends_on:
+      <<: *airflow-common-depends-on
+
+  # REMOVED: flower (Celery monitoring UI)
+
+volumes:
+  postgres-db-volume:      # Airflow metadata database
+  warehouse-db-volume:     # ADDED: bank data warehouse

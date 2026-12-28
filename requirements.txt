@@ -1,0 +1,21 @@
+# =====================================================================
+# Extra Python libraries baked into our custom Airflow image (Dockerfile).
+# Airflow itself is already in the base image — it is NOT listed here.
+# Versions are pinned so the image builds the same way every time.
+# =====================================================================
+
+# --- Database access --------------------------------------------------
+# Lets Airflow tasks talk to PostgreSQL (PostgresHook, SQLAlchemy engine).
+apache-airflow-providers-postgres
+
+# --- Data processing ---------------------------------------------------
+pyspark==4.3.0          # Spark's Python API; runs in "local mode" inside the container
+pandas==3.1.2           # small tabular work (extract step, ML preparation)
+numpy                   # installed by pandas anyway; listed for clarity
+
+# --- Machine learning --------------------------------------------------
+scipy==1.18.1           # maths/statistics (needed by scikit-learn, and Spearman correlation)
+scikit-learn==1.10.0    # baseline models, K-Means, metrics, train/test split
+xgboost-cpu==3.5.0      # XGBoost without the ~200 MB GPU libraries we don't need
+shap==0.54.1            # explains each prediction ("top reasons")
+joblib==1.6.0           # saves/loads trained models to disk
