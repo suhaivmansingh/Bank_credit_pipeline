@@ -7,7 +7,6 @@ columns, in the same form, at training time and at prediction time.
 Feature choices (from the EDA, docs/02-eda.md):
   * Customer_ID, Month          excluded by design (memorisation / doesn't generalise)
   * monthly_inhand_salary       excluded: near-duplicate of annual_income (r = 0.99)
-                                (still used by the decision layer for repayment capacity)
   * occupation                  excluded: no relationship with credit score in the EDA,
                                 and using occupation for lending decisions raises fairness concerns
   * loan-type flags             excluded: weak; the NUMBER of loans carries the signal

@@ -35,24 +35,16 @@ def query(sql: str) -> pd.DataFrame:
 def tables_ready() -> bool:
     """True if the pipeline has produced every table the dashboard needs."""
     needed = {"customer_profile", "customer_monthly", "credit_decisions",
-              "customer_segments", "segment_profiles"}
+              "customer_segments", "segment_profiles", "all_customers"}
     found = set(query("SELECT table_name FROM information_schema.tables "
                       "WHERE table_schema = 'analytics'")["table_name"])
     return needed <= found
 
 
 def customers() -> pd.DataFrame:
-    """One row per customer: profile + credit decision + segment (joined in SQL)."""
-    return query("""
-        SELECT p.*,
-               d.p_poor, d.p_standard, d.p_good, d.predicted_score, d.risk_score, d.risk_tier,
-               d.decision, d.credit_limit, d.repayment_capacity, d.limit_increase_eligible,
-               d.reason_1, d.reason_2, d.reason_3, d.scored_at, d.model_name,
-               s.segment_name, s.recommended_campaign, s.map_x, s.map_y
-        FROM analytics.customer_profile p
-        JOIN analytics.credit_decisions  d USING (customer_id)
-        JOIN analytics.customer_segments s USING (customer_id)
-    """)
+    """Every customer of the bank (existing + new), one row each: profile, credit grade, action,
+    segment. Built by the pipeline as analytics.all_customers (src/etl/customer_master.py)."""
+    return query("SELECT * FROM analytics.all_customers")
 
 
 def score_mix_by_month() -> pd.DataFrame:
@@ -70,16 +62,43 @@ def segment_profiles() -> pd.DataFrame:
 
 
 def layer_row_counts() -> pd.DataFrame:
-    return query("""
-        SELECT 'raw.credit_raw' AS table_name, COUNT(*) AS rows FROM raw.credit_raw
-        UNION ALL SELECT 'staging.credit_clean', COUNT(*) FROM staging.credit_clean
-        UNION ALL SELECT 'analytics.customer_monthly', COUNT(*) FROM analytics.customer_monthly
-        UNION ALL SELECT 'analytics.customer_profile', COUNT(*) FROM analytics.customer_profile
-        UNION ALL SELECT 'analytics.credit_decisions', COUNT(*) FROM analytics.credit_decisions
-        UNION ALL SELECT 'analytics.customer_segments', COUNT(*) FROM analytics.customer_segments
-    """)
+    tables = ["raw.credit_raw", "staging.credit_clean", "analytics.customer_monthly", "analytics.customer_profile",
+              "analytics.credit_decisions", "analytics.customer_segments", "raw.new_data_raw",
+              "staging.new_data_clean", "staging.new_data_rejects", "analytics.new_data_scores",
+              "analytics.all_customers"]
+    present = [t for t in tables if table_exists(t)]
+    return query(" UNION ALL ".join(f"SELECT '{t}' AS table_name, COUNT(*) AS rows FROM {t}" for t in present))
+
+
+def new_data_issues() -> pd.DataFrame:
+    """One row per problem that stopped a new customer's row from being scored (score_new_data DAG)."""
+    if not table_exists("staging.new_data_issues"):
+        return pd.DataFrame(columns=["customer_id", "month", "field", "value_in_file", "problem", "why",
+                                     "how_to_fix"])
+    return query("SELECT * FROM staging.new_data_issues ORDER BY customer_id, month")
+
+
+def last_scored() -> str:
+    """When the main pipeline last scored the existing customers."""
+    return str(query("SELECT MAX(scored_at) AS t FROM analytics.credit_decisions")["t"].iloc[0])
 
 
 def model_metrics(name: str) -> dict:
     path = MODELS_DIR / name
     return json.loads(path.read_text()) if path.exists() else {}
+
+
+def table_exists(qualified_name: str) -> bool:
+    return bool(query(f"SELECT to_regclass('{qualified_name}') IS NOT NULL AS ok")["ok"].iloc[0])
+
+
+def new_data_scores() -> pd.DataFrame:
+    """Results of the score_new_data DAG: one row per new customer."""
+    return query("SELECT * FROM analytics.new_data_scores")
+
+
+def new_data_rejects() -> pd.DataFrame:
+    """Rows the score_new_data DAG quarantined, with the reason."""
+    if not table_exists("staging.new_data_rejects"):
+        return pd.DataFrame(columns=["customer_id", "month", "reject_reason"])
+    return query("SELECT * FROM staging.new_data_rejects ORDER BY customer_id, month")

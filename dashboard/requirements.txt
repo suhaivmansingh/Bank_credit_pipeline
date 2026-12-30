@@ -11,5 +11,7 @@ scikit-learn==1.10.0
 xgboost-cpu==3.5.0
 shap==0.54.1
 joblib==1.6.0
+dill==0.4.1             # the model is saved inside Airflow, whose environment uses dill;
+                        # loading it needs the same library
 SQLAlchemy==2.0.59      # database toolkit used by pandas.read_sql
 psycopg[binary]==3.3.11 # PostgreSQL driver

@@ -1,23 +1,24 @@
 """
-DECISION LAYER — turns model probabilities into transparent lending decisions.
+ACTION RULE — turns the model's prediction into one clear action per customer.
 
-ML answers "how risky is this customer?"; clear business rules answer "what do we do?".
-Keeping the rules outside the model makes every decision explainable and easy to change
-(a bank's credit policy changes far more often than its model).
+The model answers "which credit grade does this customer's behaviour look like?";
+a short, transparent rule answers "what does the bank do?". Keeping the rule outside the
+model makes every action explainable and easy to change.
 
-For every customer (the latest month in analytics.customer_profile):
+For every customer (their latest month in analytics.customer_profile):
 
-1. PROBABILITIES   p_poor, p_standard, p_good from the champion model
-2. RISK SCORE      score = p_good + 0.5 * p_standard            (0 = surely Poor, 1 = surely Good)
-3. RISK TIER       A >= 0.75 | B >= 0.50 | C >= 0.30 | D < 0.30
-4. DECISION        A: Approve | B: Approve (reduced limit) | C: Manual review | D: Reject
-                   + business override: customers under 18 are NOT ELIGIBLE, whatever the model says
-5. CREDIT LIMIT    repayment capacity = 40% of monthly salary - existing monthly instalments (EMI)
-                   limit = capacity x months (A: 12, B: 6), capped at 3x monthly salary,
-                   rounded down to the nearest 100. C, D and minors: 0
-6. LIMIT INCREASE  flagged for tier A customers already using >= 35% of their current credit
-7. REASONS         top 3 factors behind the decision, from SHAP values
-                   (SHAP splits each prediction into the contribution of every feature)
+1. PROBABILITIES    p_poor, p_standard, p_good from the champion model
+2. PREDICTED GRADE  the most likely of Poor / Standard / Good
+3. ACTION
+     Good, and the model is at least 70% sure      -> Eligible for limit increase
+     Good (less sure) or Standard                  -> Keep current limit
+     Poor                                          -> No increase, monitor
+   + business override: customers under 18 are NOT ELIGIBLE, whatever the model says
+4. REASONS          top 3 factors behind the prediction, from SHAP values
+                    (SHAP splits each prediction into the contribution of every feature)
+
+Why 70%: on the 2,500 held-out customers, offers made at >= 70% go to fewer customers but
+fewer of them are really Poor (7.7% vs 9.4% with no threshold).
 
 Output table: analytics.credit_decisions (one row per customer)
 """
@@ -35,19 +36,18 @@ from ml.features import CATEGORICAL_FEATURES, CLASSES, FEATURES, FRIENDLY_NAMES
 # the dashboard imports it to score new applicants and has no Airflow installed)
 MODEL_PATH = MODELS_DIR / "credit_model.joblib"
 METRICS_PATH = MODELS_DIR / "credit_model_metrics.json"
+ACTION_CHECK_PATH = MODELS_DIR / "action_check.json"      # the action rule, checked on unseen customers
 
 OUTPUT_TABLE_SCHEMA, OUTPUT_TABLE_NAME = "analytics", "credit_decisions"
 
 # ---- Credit policy (business rules) -------------------------------------------------
-TIERS = [  # (tier, minimum risk score, decision, limit months)
-    ("A", 0.75, "Approve", 12),
-    ("B", 0.50, "Approve (reduced limit)", 6),
-    ("C", 0.30, "Manual review", 0),
-    ("D", 0.00, "Reject", 0),
-]
-MAX_EMI_SHARE = 0.40             # at most 40% of monthly salary may go to loan repayments
-LIMIT_CAP_X_SALARY = 3           # limit never exceeds 3x monthly salary
-LIMIT_INCREASE_UTILISATION = 35  # % credit used, for the limit-increase flag
+INCREASE = "Eligible for limit increase"
+KEEP = "Keep current limit"
+MONITOR = "No increase, monitor"
+NOT_ELIGIBLE = "Not eligible (under 18)"
+ACTIONS = [INCREASE, KEEP, MONITOR, NOT_ELIGIBLE]
+
+MIN_CONFIDENCE_FOR_INCREASE = 0.70   # probability of Good needed for a limit increase
 MIN_AGE = 18
 
 
@@ -55,15 +55,8 @@ def load_champion():
     return joblib.load(MODEL_PATH), json.loads(METRICS_PATH.read_text())
 
 
-def risk_tier(score: float):
-    for tier, minimum, decision, months in TIERS:
-        if score >= minimum:
-            return tier, decision, months
-    return TIERS[-1][0], TIERS[-1][2], 0
-
-
 def decide(df: pd.DataFrame, model) -> pd.DataFrame:
-    """Apply the model and the credit policy to any number of customers / applicants."""
+    """Apply the model and the action rule to any number of customers / applicants."""
     proba = model.predict_proba(df[FEATURES])
     out = pd.DataFrame({
         "p_poor": proba[:, 0].round(4),
@@ -71,32 +64,22 @@ def decide(df: pd.DataFrame, model) -> pd.DataFrame:
         "p_good": proba[:, 2].round(4),
     }, index=df.index)
     out["predicted_score"] = [CLASSES[i] for i in proba.argmax(axis=1)]
-    out["risk_score"] = (out["p_good"] + 0.5 * out["p_standard"]).round(4)
+    out["confidence"] = proba.max(axis=1).round(4)          # probability of the predicted grade
 
-    tiers = out["risk_score"].apply(risk_tier)
-    out["risk_tier"] = [t[0] for t in tiers]
-    out["decision"] = [t[1] for t in tiers]
-    months = np.array([t[2] for t in tiers])
-
-    capacity = (MAX_EMI_SHARE * df["monthly_inhand_salary"] - df["total_emi_per_month"]).clip(lower=0)
-    limit = np.minimum(capacity * months, LIMIT_CAP_X_SALARY * df["monthly_inhand_salary"])
-    out["repayment_capacity"] = capacity.round(2)
-    out["credit_limit"] = (np.floor(limit / 100) * 100).astype(int)
-
-    out["limit_increase_eligible"] = ((out["risk_tier"] == "A") &
-                                      (df["credit_utilization_ratio"] >= LIMIT_INCREASE_UTILISATION)).astype(int)
+    out["action"] = np.select(
+        [(out["predicted_score"] == "Good") & (out["p_good"] >= MIN_CONFIDENCE_FOR_INCREASE),
+         out["predicted_score"] == "Poor"],
+        [INCREASE, MONITOR], default=KEEP)
 
     # Business override: minors are never eligible, regardless of the model
-    minor = df["age"] < MIN_AGE
-    out.loc[minor, "decision"] = "Not eligible (under 18)"
-    out.loc[minor, ["credit_limit", "limit_increase_eligible"]] = 0
+    out.loc[df["age"] < MIN_AGE, "action"] = NOT_ELIGIBLE
     return out
 
 
 def explain(df: pd.DataFrame, model, decisions: pd.DataFrame, top_n: int = 3) -> pd.DataFrame:
     """Top factors per customer from SHAP values for the 'Good' class.
     Positive SHAP value = pushes towards Good; negative = pushes away from Good.
-    Approved customers get the factors that helped most; others the factors that hurt most."""
+    Customers predicted Good get the factors that helped most; others the factors that hurt most."""
     import shap
 
     prep, clf = model.named_steps["prep"], model.named_steps["clf"]
@@ -115,7 +98,7 @@ def explain(df: pd.DataFrame, model, decisions: pd.DataFrame, top_n: int = 3) ->
         feature_of.append(base)
     contrib = pd.DataFrame(good, columns=feature_of, index=df.index).T.groupby(level=0).sum().T
 
-    approved = decisions["decision"].str.startswith("Approve")
+    approved = decisions["predicted_score"] == "Good"
     reasons = []
     for idx, row in contrib.iterrows():
         ordered = row.sort_values(ascending=not approved[idx])        # helped-most or hurt-most first
@@ -127,6 +110,27 @@ def explain(df: pd.DataFrame, model, decisions: pd.DataFrame, top_n: int = 3) ->
             texts.append(f"{FRIENDLY_NAMES.get(feat, feat)} = {shown} ({effect} the score)")
         reasons.append(texts + [None] * (top_n - len(texts)))
     return pd.DataFrame(reasons, index=df.index, columns=[f"reason_{i + 1}" for i in range(top_n)])
+
+
+def action_check(profile: pd.DataFrame, result: pd.DataFrame) -> dict:
+    """How good are the actions? Use only the 2,500 customers the model never saw in training
+    (the same customer split as train_credit.py), and compare each action with the real grade."""
+    from sklearn.model_selection import GroupShuffleSplit
+
+    from ml.features import load_table
+    from ml.train_credit import RANDOM_STATE
+
+    monthly = load_table("analytics.customer_monthly")[["customer_id"]]
+    _, test_idx = next(GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=RANDOM_STATE)
+                       .split(monthly, groups=monthly["customer_id"]))
+    unseen = set(monthly["customer_id"].iloc[test_idx])
+    held = result[result["customer_id"].isin(unseen)]
+    table = (pd.crosstab(held["action"], held["actual_score"], normalize="index") * 100).round(1)
+    return {
+        "unseen_customers": int(len(held)),
+        "customers_per_action": held["action"].value_counts().to_dict(),
+        "actual_grade_pct": {a: table.loc[a].to_dict() for a in table.index},
+    }
 
 
 def score_customers() -> dict:
@@ -142,8 +146,7 @@ def score_customers() -> dict:
     reasons = explain(profile, model, decisions)
 
     result = pd.concat([
-        profile[["customer_id", "age", "occupation", "monthly_inhand_salary", "total_emi_per_month",
-                 "credit_utilization_ratio", "credit_score"]].rename(columns={"credit_score": "actual_score"}),
+        profile[["customer_id", "age", "occupation", "credit_score"]].rename(columns={"credit_score": "actual_score"}),
         decisions, reasons,
     ], axis=1)
     result["model_name"] = info["model_name"]
@@ -155,12 +158,14 @@ def score_customers() -> dict:
                   index=False, method="multi", chunksize=2_000)
     get_hook().run(f"ALTER TABLE {OUTPUT_TABLE_SCHEMA}.{OUTPUT_TABLE_NAME} ADD PRIMARY KEY (customer_id)")
 
+    check = action_check(profile, result)
+    ACTION_CHECK_PATH.write_text(json.dumps(check, indent=2))
+
     summary = {
         "customers": int(len(result)),
-        "decisions": result["decision"].value_counts().to_dict(),
-        "tiers": result["risk_tier"].value_counts().sort_index().to_dict(),
-        "limit_increase_eligible": int(result["limit_increase_eligible"].sum()),
-        "median_limit_approved": int(result.loc[result["decision"].str.startswith("Approve"), "credit_limit"].median()),
+        "predicted": result["predicted_score"].value_counts().to_dict(),
+        "actions": result["action"].value_counts().to_dict(),
+        "check_on_unseen_customers": check["actual_grade_pct"],
     }
     print(json.dumps(summary, indent=2))
     return summary

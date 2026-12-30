@@ -1,26 +1,27 @@
-"""
+r"""
 bank_credit_pipeline — the main pipeline: ETL + machine learning
 =================================================================
 
-    extract_raw -> transform_spark -> load_analytics -> quality_checks -> train_credit_model -> score_customers
-                                                                       \-> segment_customers   (in parallel)
+    extract_raw -> transform_spark -> load_analytics -> quality_checks -> train_credit_model -> score_customers --> build_customer_master
+                                                                       \-> segment_customers ------------------/   (in parallel)
 
   extract_raw      CSV -> raw.credit_raw (all text, as received)               [pandas]
   transform_spark  raw -> staging.credit_clean (cleaning rules R1-R12)         [PySpark]
   load_analytics   staging -> analytics.customer_monthly + customer_profile    [PySpark]
   quality_checks   row counts, no missing values, valid ranges, PII removed    [SQL]
   train_credit_model  LR baseline vs XGBoost, split by customer; champion/challenger   [scikit-learn]
-  score_customers     risk tier, decision, credit limit, SHAP reasons -> analytics.credit_decisions
+  score_customers     predicted grade, action (limit increase / keep / monitor), SHAP reasons -> analytics.credit_decisions
   segment_customers   K-Means segments + campaigns -> analytics.customer_segments / segment_profiles
+  build_customer_master  existing + new customers in one table -> analytics.all_customers      [SQL]
 
-The DAG file only WIRES the steps together; the logic lives in src/etl/.
+The DAG file only WIRES the steps together; the logic lives in src/etl/ and src/ml/.
 That keeps this file short, and the logic can be read (and tested) on its own.
 
 Every task replaces its output table, so the whole DAG is idempotent: trigger it again,
 or Clear any task, and the result is the same — no duplicates.
 
 The credit model and the segmentation don't depend on each other, so they run in parallel
-after the quality checks.
+after the quality checks; the customer master waits for both.
 """
 from datetime import datetime, timedelta
 
@@ -29,8 +30,8 @@ from airflow.sdk import dag, task
 
 @dag(
     dag_id="bank_credit_pipeline",
-    description="Bank credit pipeline: raw CSV -> warehouse -> credit decisions + customer segments",
-    schedule=None,                       # triggered manually (decision #13)
+    description="Bank credit pipeline: raw CSV -> warehouse -> credit actions + customer segments",
+    schedule=None,                       # triggered manually
     start_date=datetime(2026, 1, 1),
     catchup=False,
     tags=["bank", "etl", "ml"],
@@ -82,9 +83,16 @@ def bank_credit_pipeline():
         from ml.segmentation import segment_customers as run
         return run()
 
+    @task
+    def build_customer_master(score_result: dict, segment_result: dict) -> dict:
+        print(f"Inputs: {score_result} | {segment_result}")
+        from etl.customer_master import build_customer_master as run
+        return run()
+
     checks = quality_checks(load_analytics(transform_spark(extract_raw())))
-    score_customers(train_credit_model(checks))     # branch 1: credit decisions
-    segment_customers(checks)                        # branch 2: segmentation (parallel)
+    scored = score_customers(train_credit_model(checks))     # branch 1: credit actions
+    segmented = segment_customers(checks)                    # branch 2: segmentation (parallel)
+    build_customer_master(scored, segmented)                 # joins both branches
 
 
 bank_credit_pipeline()

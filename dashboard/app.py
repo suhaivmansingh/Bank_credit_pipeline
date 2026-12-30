@@ -4,13 +4,15 @@ Bank Credit Pipeline — interactive dashboard (Streamlit)
 Run (inside Docker):  docker compose up -d   ->   http://localhost:8501
 
 Pages
-  1. Overview              customers, demographics, credit score mix, trend
-  2. Spending & behaviour  spending patterns and how they relate to credit score
-  3. Credit decisions      portfolio decisions, customer look-up, NEW APPLICANT form
-  4. Segments & campaigns  K-Means segments, customer map, campaign target lists
-  5. Model & pipeline      model performance, cluster selection, data freshness
+  1. Overview              every customer of the bank (existing + new): demographics, credit
+                           grades, spending and saving
+  2. Credit decisions      the action for every customer, customer look-up, NEW APPLICANT form
+  3. Segments & campaigns  K-Means segments, customer map, campaign target lists
+  4. Model & data          the data behind the models, model performance, cluster selection
 
-The sidebar filters (segment, age, occupation) apply to pages 1-4.
+All customer pages read analytics.all_customers (the customer master). Credit grade = the real
+grade where the bank has one (existing customers), otherwise the model's prediction (new customers).
+The sidebar filters (customer type, segment, age, occupation) apply to pages 1-3.
 
 How Streamlit works: this script runs top to bottom every time the user interacts.
 Widgets (selectboxes, sliders, forms) return their current value, and charts are
@@ -30,8 +32,8 @@ sys.path.insert(0, str(Path(__file__).parent))           # import data.py / char
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))   # our shared code: src/ml (model + policy)
 
 import data                                              # noqa: E402
-from charts import (AQUA, BLUE, DECISION_ORDER, ORANGE, SCORE_COLORS, SCORE_ORDER,  # noqa: E402
-                    SEGMENT_COLORS, SEGMENT_ORDER, SEGMENT_SYMBOLS, TIER_ORDER, style_bars)
+from charts import (ACTION_COLORS, ACTION_ORDER, AQUA, BLUE, ORANGE, SCORE_COLORS, SCORE_ORDER,  # noqa: E402
+                    SEGMENT_COLORS, SEGMENT_ORDER, SEGMENT_SYMBOLS, style_bars)
 
 st.set_page_config(page_title="Bank Credit Analytics", page_icon="🏦", layout="wide")
 
@@ -39,6 +41,28 @@ st.set_page_config(page_title="Bank Credit Analytics", page_icon="🏦", layout=
 def fmt(n, prefix="", decimals=0):
     """12345.6 -> '12,346' (thousands separators for KPI cards)."""
     return f"{prefix}{n:,.{decimals}f}"
+
+
+def pct(p) -> str:
+    """0.623 -> '62%'; tiny values show as '<1%' instead of a misleading '0%'."""
+    return "<1%" if p < 0.005 else f"{p:.0%}"
+
+
+def action_reason(row: pd.Series) -> str:
+    """One sentence: why this customer got this action (mirrors the rule in ml/decisions.py)."""
+    pred, action = row["predicted_score"], row["action"]
+    if action == ACTION_ORDER[3]:
+        age = row.get("age")
+        who = f"the customer is {int(age)}" if pd.notna(age) else "the customer is under 18"
+        return (f"The model predicts {pred} ({pct(row['confidence'])}), but {who}: customers under 18 are never "
+                f"eligible for credit.")
+    if action == ACTION_ORDER[0]:
+        return f"The model predicts Good at {pct(row['p_good'])}, at or above the 70% needed for an increase."
+    if action == ACTION_ORDER[1] and pred == "Good":
+        return f"The model predicts Good at {pct(row['p_good'])}, below the 70% needed for an increase."
+    if action == ACTION_ORDER[1]:
+        return f"The model predicts Standard ({pct(row['confidence'])}), so the limit stays as it is."
+    return f"The model predicts Poor ({pct(row['confidence'])}): no increase, and the customer is watched for risk."
 
 
 _card_ids = itertools.count()        # unique keys for card containers (reset on every rerun)
@@ -106,20 +130,24 @@ with st.sidebar:
     st.caption("Airflow · Spark · PostgreSQL · XGBoost · K-Means")
     st.divider()
     st.markdown("**Filters**")
+    type_filter = st.radio("Customers", ["All", "Existing", "New"], horizontal=True)
     # An empty selection means "all" — keeps the sidebar clean instead of 15 tags
     seg_filter = st.multiselect("Segment", SEGMENT_ORDER, placeholder="All segments") or SEGMENT_ORDER
     age_min, age_max = int(ALL["age"].min()), int(ALL["age"].max())
     age_filter = st.slider("Age", age_min, age_max, (age_min, age_max))
-    occupations = sorted(ALL["occupation"].unique())
+    occupations = sorted(ALL["occupation"].dropna().unique())
     occ_filter = st.multiselect("Occupation", occupations, placeholder="All occupations") or occupations
-    st.caption("Filters apply to the Overview, Spending, Decisions and Segments pages.")
+    st.caption("Filters apply to the Overview, Credit decisions and Segments pages.")
     if st.button("Refresh data"):
         st.cache_data.clear()                             # force a re-read from the warehouse
         st.rerun()
 
-DF = ALL[ALL["segment_name"].isin(seg_filter)
-         & ALL["age"].between(*age_filter)
-         & ALL["occupation"].isin(occ_filter)]
+# Customers that couldn't be scored have no segment (and maybe no age/occupation): keep them unless a
+# filter is actually set
+DF = ALL[(ALL["segment_name"].isin(seg_filter) | (ALL["segment_name"].isna() & (len(seg_filter) == len(SEGMENT_ORDER))))
+         & (ALL["age"].between(*age_filter) | ALL["age"].isna())
+         & (ALL["occupation"].isin(occ_filter) | ALL["occupation"].isna())
+         & ((ALL["customer_type"] == type_filter) if type_filter != "All" else True)]
 
 
 def empty_guard() -> bool:
@@ -133,19 +161,27 @@ def empty_guard() -> bool:
 # Page 1 — Overview
 # =====================================================================================
 def page_overview():
-    st.title("Customer overview")
-    st.caption("Latest month (August) for each customer. Credit scores are the bank's existing grades.")
+    st.title("Bank overview")
+    st.caption("Every customer of the bank: existing customers (their latest month) and new customers scored by "
+               "the score_new_data DAG. Credit grade = the real grade where the bank has one, otherwise the "
+               "model's prediction.")
     if empty_guard():
         return
 
-    approved = DF["decision"].str.startswith("Approve")
+    types = DF["customer_type"].value_counts()
     c = st.columns(6)
     c[0].metric("Customers", fmt(len(DF)), border=True)
     c[1].metric("Median annual income", fmt(DF["annual_income"].median(), "$"), border=True)
     c[2].metric("Median outstanding debt", fmt(DF["outstanding_debt"].median(), "$"), border=True)
-    c[3].metric("Good credit score", f"{100 * (DF['credit_score'] == 'Good').mean():.1f}%", border=True)
-    c[4].metric("Approved for credit", fmt(approved.sum()), border=True)
-    c[5].metric("Avg approved limit", fmt(DF.loc[approved, "credit_limit"].mean() if approved.any() else 0, "$"), border=True)
+    graded = DF[DF["credit_score"].notna()]
+    c[3].metric("Good credit grade", f"{100 * (graded['credit_score'] == 'Good').mean():.1f}%" if len(graded) else "–",
+                border=True)
+    c[4].metric("Eligible for limit increase", fmt((DF["action"] == ACTION_ORDER[0]).sum()), border=True)
+    c[5].metric("To monitor", fmt((DF["action"] == ACTION_ORDER[2]).sum()), border=True)
+    not_scored = (DF["action"] == ACTION_ORDER[4]).sum()
+    st.caption(f"{fmt(types.get('Existing', 0))} existing customers · {fmt(types.get('New', 0))} new customers"
+               + (f" ({fmt(not_scored)} not scored: data needs fixing, see Credit decisions → Look up)"
+                  if not_scored else ""))
 
     left, mid, right = st.columns(3)
     with left:
@@ -154,11 +190,11 @@ def page_overview():
         counts["pct"] = (100 * counts["customers"] / counts["customers"].sum()).round(1)
         fig = px.bar(counts, x="credit_score", y="customers", color="credit_score",
                      color_discrete_map=SCORE_COLORS, text=counts["pct"].astype(str) + "%",
-                     title="Credit score", labels={"credit_score": "", "customers": "Customers"})
+                     title="Credit grade", labels={"credit_score": "", "customers": "Customers"})
         fig.update_layout(showlegend=False)
         show(style_bars(fig))
     with mid:
-        bands = pd.cut(DF["age"], [0, 17, 25, 35, 45, 60], labels=["<18", "18–25", "26–35", "36–45", "46–56"])
+        bands = pd.cut(DF["age"], [0, 17, 25, 35, 45, 200], labels=["<18", "18–25", "26–35", "36–45", "46+"])
         ages = bands.value_counts().sort_index().reset_index()
         ages.columns = ["age_band", "customers"]
         fig = px.bar(ages, x="age_band", y="customers", title="Age bands",
@@ -171,81 +207,57 @@ def page_overview():
                      labels={"occupation": "", "customers": "Customers"}, color_discrete_sequence=[BLUE])
         show(style_bars(fig))
 
+    # --- Spending and saving --------------------------------------------------------
+    st.subheader("How do our customers spend and save?")
+    c = st.columns(4)
+    c[0].metric("Median invested / month", fmt(DF["amount_invested_monthly"].median(), "$"), border=True)
+    c[1].metric("Median loan instalments / month", fmt(DF["total_emi_per_month"].median(), "$"), border=True)
+    c[2].metric("Median balance / month", fmt(DF["monthly_balance"].median(), "$"), border=True)
+    c[3].metric("High spenders", f"{100 * (DF['spend_level'] == 'High').mean():.0f}%", border=True)
+
+    left, right = st.columns(2)
+    with left:
+        pattern = (DF["spend_level"] + " spend · " + DF["payment_size"].str.lower() + " payments")
+        order = [f"{s} spend · {p} payments" for s in ["Low", "High"] for p in ["small", "medium", "large"]]
+        counts = pattern.value_counts().reindex(order, fill_value=0).reset_index()
+        counts.columns = ["pattern", "customers"]
+        counts["pct"] = 100 * counts["customers"] / counts["customers"].sum()
+        fig = px.bar(counts.iloc[::-1], x="customers", y="pattern", orientation="h", title="Spending patterns",
+                     text=counts.iloc[::-1]["pct"].round(0).astype(int).astype(str) + "%",
+                     labels={"pattern": "", "customers": "Customers"}, color_discrete_sequence=[BLUE])
+        top = counts.sort_values("customers", ascending=False).iloc[0]
+        show(style_bars(fig), 340, caption=f"Most common pattern: {top['pattern']} ({top['pct']:.0f}% of customers).")
+    with right:
+        metrics = {"annual_income": "Annual income", "monthly_balance": "Monthly balance",
+                   "amount_invested_monthly": "Invested monthly", "outstanding_debt": "Outstanding debt"}
+        with card():
+            choice = st.selectbox("Do richer customers have better credit? Compare", list(metrics),
+                                  format_func=metrics.get)
+        med = DF.groupby("credit_score")[choice].median().reindex(SCORE_ORDER)
+        med_df = med.reset_index()
+        med_df.columns = ["credit_score", "value"]
+        fig = px.bar(med_df, x="credit_score", y="value", color="credit_score", color_discrete_map=SCORE_COLORS,
+                     title=f"Median {metrics[choice].lower()} by credit grade",
+                     text=med_df["value"].map(lambda v: fmt(v, "$") if pd.notna(v) else ""),
+                     labels={"credit_score": "", "value": metrics[choice]})
+        fig.update_layout(showlegend=False)
+        higher = "higher" if med.get("Good", 0) > med.get("Poor", 0) else "lower"
+        show(style_bars(fig), 240, caption=f"Customers with a Good grade have a {higher} median "
+                                           f"{metrics[choice].lower()} than those with a Poor grade.")
+
     mix = data.score_mix_by_month()
     mix["pct"] = 100 * mix["n"] / mix.groupby("month_num")["n"].transform("sum")
     fig = px.line(mix, x="month", y="pct", color="credit_score", markers=True,
                   color_discrete_map=SCORE_COLORS, category_orders={"credit_score": SCORE_ORDER},
-                  title="Credit score mix over the 8 months",
+                  title="Credit grade mix over the 8 months of history",
                   labels={"month": "", "pct": "% of customers", "credit_score": ""})
     fig.update_traces(line_width=2, marker_size=8)
     fig.update_yaxes(range=[0, 70])
-    show(fig, 340, caption="All customers, all 8 months (not affected by filters).")
+    show(fig, 340, caption="Existing customers, January to August, real grades (not affected by filters).")
 
 
 # =====================================================================================
-# Page 2 — Spending & behaviour
-# =====================================================================================
-def page_spending():
-    st.title("Spending & behaviour")
-    if empty_guard():
-        return
-
-    left, right = st.columns(2)
-    with left:
-        beh = DF.groupby(["spend_level", "payment_size"]).size().reset_index(name="customers")
-        fig = px.bar(beh, x="spend_level", y="customers", color="payment_size", barmode="group",
-                     category_orders={"spend_level": ["Low", "High"], "payment_size": ["Small", "Medium", "Large"]},
-                     color_discrete_sequence=[BLUE, ORANGE, AQUA], title="Spending level × payment size",
-                     labels={"spend_level": "Spending level", "customers": "Customers", "payment_size": "Payment size"})
-        show(style_bars(fig))
-    with right:
-        metrics = {"annual_income": "Annual income", "monthly_balance": "Monthly balance",
-                   "amount_invested_monthly": "Invested monthly", "outstanding_debt": "Outstanding debt"}
-        choice = st.selectbox("Compare by credit score", list(metrics), format_func=metrics.get)
-        med = DF.groupby("credit_score")[choice].median().reindex(SCORE_ORDER).reset_index()
-        fig = px.bar(med, x="credit_score", y=choice, color="credit_score", color_discrete_map=SCORE_COLORS,
-                     title=f"Median {metrics[choice].lower()} by credit score",
-                     labels={"credit_score": "", choice: metrics[choice]})
-        fig.update_layout(showlegend=False)
-        show(style_bars(fig), 330)
-
-    left, right = st.columns(2)
-
-    def stacked_share(col, order, title):
-        tab = (pd.crosstab(DF[col], DF["credit_score"], normalize="index") * 100)
-        tab = tab.reindex(index=[o for o in order if o in tab.index], columns=SCORE_ORDER, fill_value=0)
-        long = tab.reset_index().melt(id_vars=col, var_name="credit_score", value_name="pct")
-        fig = px.bar(long, x="pct", y=col, color="credit_score", orientation="h",
-                     color_discrete_map=SCORE_COLORS, category_orders={"credit_score": SCORE_ORDER, col: order},
-                     title=title, labels={"pct": "% of customers", col: ""})
-        fig.update_xaxes(range=[0, 100])
-        return style_bars(fig)
-
-    with left:
-        show(stacked_share("credit_mix", ["Bad", "Standard", "Good"], "Credit mix → credit score"), 300)
-    with right:
-        show(stacked_share("payment_of_min_amount", ["Yes", "No"], "Pays only the minimum → credit score"), 300)
-
-    left, right = st.columns(2)
-    with left:
-        loan_cols = [c for c in DF.columns if c.startswith("has_")]
-        loans = DF[loan_cols].sum().sort_values().reset_index()
-        loans.columns = ["loan_type", "customers"]
-        loans["loan_type"] = loans["loan_type"].str.replace("has_", "").str.replace("_", " ").str.title()
-        fig = px.bar(loans, x="customers", y="loan_type", orientation="h", title="Customers holding each loan type",
-                     labels={"loan_type": "", "customers": "Customers"}, color_discrete_sequence=[BLUE])
-        show(style_bars(fig))
-    with right:
-        fig = px.box(DF, x="credit_score", y="debt_to_income", color="credit_score", points=False,
-                     color_discrete_map=SCORE_COLORS, category_orders={"credit_score": SCORE_ORDER},
-                     title="Debt-to-income ratio by credit score",
-                     labels={"credit_score": "", "debt_to_income": "Debt ÷ annual income"})
-        fig.update_layout(showlegend=False)
-        show(fig)
-
-
-# =====================================================================================
-# Page 3 — Credit decisions
+# Page 2 — Credit decisions
 # =====================================================================================
 def decision_card(row: pd.Series):
     """Result card for one customer or applicant."""
@@ -254,13 +266,15 @@ def decision_card(row: pd.Series):
 
 
 def _decision_card_body(row: pd.Series):
-    colour = {"A": "green", "B": "blue", "C": "orange", "D": "red"}.get(row["risk_tier"], "gray")
-    st.markdown(f"### :{colour}[{row['decision']}]")
+    colour = dict(zip(ACTION_ORDER, ["green", "blue", "orange", "gray"])).get(row["action"], "gray")
+    st.markdown(f"### Action: :{colour}[{row['action']}]")
+    st.caption(action_reason(row))
+    actual = row.get("credit_score") if row.get("grade_source", "real") == "real" else None
     c = st.columns(4)
-    c[0].metric("Risk tier", row["risk_tier"], border=True)
-    c[1].metric("Risk score", f"{row['risk_score']:.2f}", border=True)
-    c[2].metric("Credit limit", fmt(row["credit_limit"], "$"), border=True)
-    c[3].metric("Predicted score", row["predicted_score"], border=True)
+    c[0].metric("Predicted grade", row["predicted_score"], border=True)
+    c[1].metric("Probability of Good", pct(row["p_good"]), border=True)
+    c[2].metric("Model confidence", pct(row["confidence"]), border=True)
+    c[3].metric("Actual grade", actual if isinstance(actual, str) else "New customer", border=True)
     probs = pd.DataFrame({"class": SCORE_ORDER,
                           "probability": [row["p_poor"], row["p_standard"], row["p_good"]]})
     fig = px.bar(probs, x="probability", y="class", orientation="h", color="class",
@@ -274,10 +288,39 @@ def _decision_card_body(row: pd.Series):
             st.markdown(f"- {r}")
 
 
+def segment_card(segment_name: str, description: str, campaign: str):
+    with card():
+        st.markdown(f"**Segment:** {segment_name}")
+        if description:
+            st.caption(description)
+        st.info(campaign, icon="📣")
+
+
+def not_scored_card(customer_id: str):
+    """Card for a new customer whose data couldn't be scored: what is wrong and how to fix it."""
+    issues = data.new_data_issues()
+    issues = issues[issues["customer_id"] == customer_id]
+    with card():
+        st.markdown(f"### Action: :gray[{ACTION_ORDER[4]}]")
+        st.caption("This new customer's data has problems the cleaning couldn't repair, so the model didn't "
+                   "score them. Nothing is guessed: fix the values below and the customer will be scored.")
+        if issues.empty:
+            st.info("No details found: trigger score_new_data again.")
+            return
+        st.markdown(f"**{len(issues)} problem{'s' if len(issues) > 1 else ''} to fix**")
+        for _, i in issues.iterrows():
+            st.markdown(f"- **{i['field']}** ({i['month']}): value in file `{i['value_in_file']}`, "
+                        f"{i['problem']}.  \n  **How to fix:** {i['how_to_fix']}")
+        st.markdown(f"**Why it can't be repaired:** {issues['why'].iloc[0]}")
+        st.success("Fix these values in `samples/new_customers.csv`, then trigger **score_new_data** in Airflow "
+                   "and press **Refresh data**.", icon="🛠️")
+
+
 def applicant_form():
-    """Score a NEW applicant with the trained model and the same credit policy as the pipeline."""
+    """Score a NEW applicant with the trained model and the same action rule as the pipeline."""
     from ml.decisions import decide, explain, load_champion
     from ml.features import add_engineered_features
+    from ml.segmentation import assign_segment
 
     med = ALL.median(numeric_only=True)
     with st.form("applicant"):
@@ -332,74 +375,104 @@ def applicant_form():
     model, info = load_champion()
     result = decide(applicant, model)
     reasons = explain(applicant, model, result)
-    decision_card(pd.concat([result, reasons], axis=1).iloc[0])
+    segment = assign_segment(applicant).iloc[0]
+    left, right = st.columns([2, 1])
+    with left:
+        decision_card(pd.concat([applicant[["age"]], result, reasons], axis=1).iloc[0])
+    with right:
+        segment_card(segment["segment_name"], segment["segment_description"], segment["recommended_campaign"])
     st.caption(f"Scored live by the champion model ({info['model_name']}, trained {info['trained_at']}) "
-               "with the same credit policy the pipeline applies.")
+               "with the same action rule and segmentation the pipeline applies. Nothing is saved: to add "
+               "customers to the warehouse, use the score_new_data DAG.")
 
 
 def page_decisions():
     st.title("Credit decisions")
-    st.caption("Model: probability of each credit score → risk tier → decision and credit limit "
-               "(policy: 40% of salary for repayments, minus existing instalments).")
+    st.caption("The model predicts each customer's credit grade from their behaviour. A simple rule turns it "
+               "into an action: **Good** with at least 70% probability → eligible for a limit increase; "
+               "**Standard** (or a less certain Good) → keep the current limit; **Poor** → no increase, monitor; "
+               "under 18 → not eligible.")
     if empty_guard():
         return
 
-    counts = DF["decision"].value_counts()
-    c = st.columns(6)
-    for i, d in enumerate(DECISION_ORDER):
-        c[i].metric(d, fmt(counts.get(d, 0)), border=True)
-    c[5].metric("Limit increase eligible", fmt(DF["limit_increase_eligible"].sum()), border=True)
+    counts = DF["action"].value_counts()
+    shown = ACTION_ORDER if counts.get(ACTION_ORDER[4], 0) else ACTION_ORDER[:4]
+    c = st.columns(len(shown))
+    for i, a in enumerate(shown):
+        c[i].metric(a, fmt(counts.get(a, 0)), border=True)
 
     left, right = st.columns(2)
     with left:
-        tier = pd.crosstab(DF["risk_tier"], DF["credit_score"]).reindex(index=TIER_ORDER, columns=SCORE_ORDER,
-                                                                         fill_value=0)
-        long = tier.reset_index().melt(id_vars="risk_tier", var_name="credit_score", value_name="customers")
-        fig = px.bar(long, x="risk_tier", y="customers", color="credit_score", color_discrete_map=SCORE_COLORS,
-                     category_orders={"credit_score": SCORE_ORDER, "risk_tier": TIER_ORDER},
-                     title="Risk tier vs actual credit score",
-                     labels={"risk_tier": "Risk tier (A = safest)", "customers": "Customers"})
-        show(style_bars(fig))
-    with right:
-        appr = DF[DF["decision"].str.startswith("Approve")]
-        fig = px.histogram(appr, x="credit_limit", color="risk_tier", nbins=30,
-                           color_discrete_map={"A": AQUA, "B": BLUE}, category_orders={"risk_tier": ["A", "B"]},
-                           title="Credit limits of approved customers",
-                           labels={"credit_limit": "Credit limit ($)", "risk_tier": "Tier"})
-        fig.update_layout(yaxis_title="Customers")
-        show(style_bars(fig))
+        scored = DF[DF["action"] != ACTION_ORDER[4]]
+        groups = np.select(
+            [scored["age"] < 18, (scored["predicted_score"] == "Good") & (scored["p_good"] >= 0.70),
+             scored["predicted_score"] == "Good", scored["predicted_score"] == "Standard"],
+            ["Under 18", "Good ≥ 70%", "Good < 70%", "Standard"], default="Poor")
+        order = ["Good ≥ 70%", "Good < 70%", "Standard", "Poor", "Under 18"]
+        rule = (pd.DataFrame({"prediction": groups, "action": scored["action"].values})
+                .value_counts().reset_index(name="customers"))
+        fig = px.bar(rule, x="prediction", y="customers", color="action", text="customers",
+                     color_discrete_map=ACTION_COLORS,
+                     category_orders={"prediction": order, "action": ACTION_ORDER},
+                     title="How the rule turns predictions into actions",
+                     labels={"prediction": "Model prediction", "customers": "Customers", "action": ""})
+        fig.update_traces(texttemplate="%{text:,}")
+        fig.update_xaxes(tickangle=0)
+        show(style_bars(fig), 400, caption="Only the 70% bar splits the Good predictions (Good ≥ 70% → increase, "
+                                           "Good < 70% → keep). Standard always keeps the limit, Poor is always "
+                                           "monitored, and under-18s (any grade) are never eligible.")
+    with right, card():
+        st.markdown("**Action lists**")
+        cols = ["customer_id", "customer_type", "credit_score", "p_good", "p_poor"]
+        conf = {"p_good": st.column_config.NumberColumn("Probability of Good", format="percent"),
+                "p_poor": st.column_config.NumberColumn("Probability of Poor", format="percent"),
+                "credit_score": "Credit grade", "customer_type": "Customer"}
+        inc_tab, mon_tab = st.tabs([f"Eligible for limit increase", f"To monitor"])
+        for tab, action, sort, name in [(inc_tab, ACTION_ORDER[0], "p_good", "limit_increase"),
+                                        (mon_tab, ACTION_ORDER[2], "p_poor", "monitor")]:
+            with tab:
+                lst = DF[DF["action"] == action].sort_values(sort, ascending=False)[cols]
+                st.dataframe(lst, hide_index=True, width="stretch", height=250, column_config=conf)
+                st.download_button(f"Download {len(lst):,} customers (CSV)", lst.to_csv(index=False),
+                                   file_name=f"{name}.csv", mime="text/csv", key=f"dl_{name}")
 
     tab_lookup, tab_new = st.tabs(["🔎 Look up a customer", "📝 Assess a new applicant"])
     with tab_lookup:
-        cid = st.selectbox("Customer ID", sorted(DF["customer_id"]))
+        cid = st.selectbox("Customer ID (type to search)", sorted(DF["customer_id"]))
         row = DF.set_index("customer_id").loc[cid]
         left, right = st.columns([2, 1])
         with left:
-            decision_card(row)
-        with right, card():
-            st.markdown("**Customer**")
-            st.markdown(f"- Age: {row['age']} · {row['occupation']}\n"
-                        f"- Monthly salary: {fmt(row['monthly_inhand_salary'], '$')}\n"
-                        f"- Existing instalments: {fmt(row['total_emi_per_month'], '$')}/month\n"
-                        f"- Actual credit score: **{row['credit_score']}**\n"
-                        f"- Segment: **{row['segment_name']}**\n"
-                        f"- Campaign: {row['recommended_campaign']}")
-            if row["limit_increase_eligible"]:
-                st.success("Eligible for a credit-limit increase")
+            if row["action"] == ACTION_ORDER[4]:
+                not_scored_card(cid)
+            else:
+                decision_card(row)
+        with right:
+            def show_value(v, prefix=""):
+                return "unknown" if pd.isna(v) else (fmt(v, prefix) if isinstance(v, (int, float)) else str(v))
+            with card():
+                st.markdown("**Customer**")
+                st.markdown(f"- {row['customer_type']} customer\n"
+                            f"- Age: {show_value(row['age'])} · {show_value(row['occupation'])}\n"
+                            f"- Annual income: {show_value(row['annual_income'], '$')}\n"
+                            f"- Outstanding debt: {show_value(row['outstanding_debt'], '$')}")
+            if pd.notna(row["segment_name"]):
+                segment_card(row["segment_name"], None, row["recommended_campaign"])
     with tab_new:
         applicant_form()
 
 
 # =====================================================================================
-# Page 4 — Segments & campaigns
+# Page 3 — Segments & campaigns
 # =====================================================================================
 def page_segments():
     st.title("Customer segments & campaigns")
-    st.caption("K-Means clustering on 12 behaviour and money features (credit score not used).")
+    st.caption("K-Means clustering on 12 behaviour and money features (credit grade not used). New customers are "
+               "placed in the same segments by the saved model.")
     if empty_guard():
         return
 
-    profiles = data.segment_profiles().set_index("segment_name")
+    profiles = data.segment_profiles().set_index("segment_name")      # typical values, learned in training
+    sizes = DF["segment_name"].value_counts()                           # live counts incl. new customers
     cols = st.columns(len(SEGMENT_ORDER))
     for col, seg in zip(cols, SEGMENT_ORDER):
         if seg not in profiles.index:
@@ -407,7 +480,7 @@ def page_segments():
         p = profiles.loc[seg]
         with col, card():
             st.markdown(f"#### {seg}")
-            st.metric("Customers", f"{fmt(p['customers'])} ({p['share_pct']:.0f}%)")
+            st.metric("Customers", f"{fmt(sizes.get(seg, 0))} ({100 * sizes.get(seg, 0) / max(sizes.sum(), 1):.0f}%)")
             st.caption(p["description"])
             st.markdown(f"Income **{fmt(p['annual_income'], '$')}** · Debt **{fmt(p['outstanding_debt'], '$')}**  \n"
                         f"Loans **{p['num_of_loan']:.0f}** · Poor score **{p['pct_poor']:.0f}%**")
@@ -415,53 +488,91 @@ def page_segments():
 
     left, right = st.columns([3, 2])
     with left:
-        sample = DF.sample(min(len(DF), 4000), random_state=1)
+        new = DF[DF["customer_type"] == "New"]
+        existing = DF[DF["customer_type"] == "Existing"]
+        sample = pd.concat([existing.sample(min(len(existing), 4000), random_state=1), new])
         fig = px.scatter(sample, x="map_x", y="map_y", color="segment_name", symbol="segment_name",
                          color_discrete_map=SEGMENT_COLORS, symbol_map=SEGMENT_SYMBOLS,
                          category_orders={"segment_name": SEGMENT_ORDER}, opacity=0.6,
-                         hover_data={"customer_id": True, "annual_income": ":,.0f", "outstanding_debt": ":,.0f",
-                                     "map_x": False, "map_y": False},
-                         title="Customer map (PCA projection, sample of 4,000)",
+                         hover_data={"customer_id": True, "customer_type": True, "annual_income": ":,.0f",
+                                     "outstanding_debt": ":,.0f", "map_x": False, "map_y": False},
+                         title="Customer map (PCA projection; sample of 4,000 existing + every new customer)",
                          labels={"map_x": "Component 1", "map_y": "Component 2", "segment_name": ""})
         fig.update_traces(marker_size=8, marker_line_color="white", marker_line_width=1)
+        if len(new):
+            fig.add_trace(go.Scatter(x=new["map_x"], y=new["map_y"], mode="markers", name="New customers",
+                                     marker=dict(size=15, symbol="star", color="rgba(0,0,0,0)",
+                                                 line=dict(color="#1a1f2b", width=2)),
+                                     text=new["customer_id"], hovertemplate="%{text} (new)<extra></extra>"))
         show(fig, 460)
     with right:
-        mix = pd.crosstab(DF["segment_name"], DF["decision"], normalize="index") * 100
+        mix = pd.crosstab(DF["segment_name"], DF["action"], normalize="index") * 100
         mix = mix.reindex(index=[s for s in SEGMENT_ORDER if s in mix.index],
-                          columns=[d for d in DECISION_ORDER if d in mix.columns])
-        long = mix.reset_index().melt(id_vars="segment_name", var_name="decision", value_name="pct")
-        fig = px.bar(long, x="pct", y="segment_name", color="decision", orientation="h",
-                     category_orders={"segment_name": SEGMENT_ORDER, "decision": DECISION_ORDER},
-                     color_discrete_sequence=[AQUA, BLUE, ORANGE, "#ec4647", "#999999"],
-                     title="Credit decision by segment", labels={"pct": "% of segment", "segment_name": ""})
+                          columns=[a for a in ACTION_ORDER if a in mix.columns])
+        long = mix.reset_index().melt(id_vars="segment_name", var_name="action", value_name="pct")
+        fig = px.bar(long, x="pct", y="segment_name", color="action", orientation="h",
+                     category_orders={"segment_name": SEGMENT_ORDER, "action": ACTION_ORDER},
+                     color_discrete_map=ACTION_COLORS,
+                     title="Credit action by segment", labels={"pct": "% of segment", "segment_name": ""})
         fig.update_xaxes(range=[0, 100])
         show(style_bars(fig), 460)
-    st.caption("The segmentation never saw credit scores, yet the credit model rejects most Stretched Borrowers "
+    st.caption("The segmentation never saw credit scores, yet the credit model flags most Stretched Borrowers for monitoring "
                "— two independent methods agree.")
 
     st.subheader("Campaign target list")
-    st.markdown("Credit products go only to customers the credit model **approves**; others receive the "
+    st.markdown("Credit offers go only to customers **eligible for a limit increase**; others receive the "
                 "non-credit part of their segment's campaign.")
     c = st.columns(2)
     seg = c[0].selectbox("Segment", [s for s in SEGMENT_ORDER if s in DF["segment_name"].unique()])
-    only_approved = c[1].toggle("Only credit-approved customers", value=True)
+    only_eligible = c[1].toggle("Only customers eligible for a limit increase", value=True)
     target = DF[DF["segment_name"] == seg]
-    if only_approved:
-        target = target[target["decision"].str.startswith("Approve")]
-    out = target[["customer_id", "age", "occupation", "annual_income", "decision", "credit_limit",
-                  "recommended_campaign"]].sort_values("credit_limit", ascending=False)
+    if only_eligible:
+        target = target[target["action"] == ACTION_ORDER[0]]
+    out = target[["customer_id", "customer_type", "age", "occupation", "annual_income", "credit_score", "p_good", "action",
+                  "recommended_campaign"]].sort_values("p_good", ascending=False)
     st.dataframe(out, hide_index=True, width="stretch", height=300)
     st.download_button(f"Download {len(out):,} customers (CSV)", out.to_csv(index=False),
                        file_name=f"campaign_{seg.lower().replace(' ', '_')}.csv", mime="text/csv")
 
 
 # =====================================================================================
-# Page 5 — Model & pipeline
+# Page 4 — Model & data
 # =====================================================================================
 def page_model():
-    st.title("Model performance & pipeline")
+    st.title("Model & data")
+    st.caption("How the models were built and checked, and the data behind them. Not affected by filters.")
     credit = data.model_metrics("credit_model_metrics.json")
     seg = data.model_metrics("segmentation_metrics.json")
+
+    # --- Data used ------------------------------------------------------------------
+    st.subheader("Data used")
+    existing = ALL[ALL["customer_type"] == "Existing"]
+    new = ALL[ALL["customer_type"] == "New"]
+    rejects = data.new_data_rejects()
+    issues = data.new_data_issues()
+    left, right = st.columns(2)
+    with left, card():
+        st.markdown("**Training data: `train.csv`** (real credit grades)")
+        c = st.columns(3)
+        c[0].metric("Rows", fmt(credit.get("train_rows", 0) + credit.get("test_rows", 0)) if credit else "–")
+        c[1].metric("Customers", fmt(len(existing)))
+        c[2].metric("Months", "Jan–Aug")
+        if credit:
+            n_test = credit["test_customers"]
+            st.markdown(f"Split **by customer**: the model learns from **{fmt(len(existing) - n_test)}** customers "
+                        f"and is tested on **{fmt(n_test)}** customers it never saw.")
+    with right, card():
+        st.markdown("**New customers: `samples/new_customers.csv`** (scored by the `score_new_data` DAG)")
+        c = st.columns(3)
+        c[0].metric("Scored", fmt((new["action"] != ACTION_ORDER[4]).sum()))
+        c[1].metric("Quarantined rows", fmt(len(rejects)))
+        c[2].metric("Learned from", "No")
+        st.markdown("New customers have no real grade, so the models are only **applied** to them. Rows that "
+                    "can't be repaired, or with an ID that already exists, are quarantined. What to fix:")
+        if not issues.empty:
+            st.dataframe(issues[["customer_id", "month", "field", "value_in_file", "problem", "how_to_fix"]],
+                         hide_index=True, width="stretch",
+                         column_config={"value_in_file": "Value in file", "how_to_fix": "How to fix"})
 
     st.subheader("Credit score model")
     if credit:
@@ -499,8 +610,42 @@ def page_model():
         per["support"] = per["support"].astype(int)
         st.dataframe(per.style.format({"precision": "{:.3f}", "recall": "{:.3f}", "f1-score": "{:.3f}",
                                        "support": "{:,}"}), width="stretch")
+
     else:
         st.info("No credit model found yet: run the pipeline.")
+
+    st.subheader("Credit actions vs real grades")
+    left, right = st.columns(2)
+    with left:
+        mix = pd.crosstab(existing["action"], existing["credit_score"]).reindex(
+            index=[a for a in ACTION_ORDER if a in set(existing["action"])], columns=SCORE_ORDER, fill_value=0)
+        long = mix.reset_index().melt(id_vars="action", var_name="credit_score", value_name="customers")
+        fig = px.bar(long, x="action", y="customers", color="credit_score", color_discrete_map=SCORE_COLORS,
+                     category_orders={"credit_score": SCORE_ORDER, "action": ACTION_ORDER},
+                     title="All existing customers: real grade behind each action",
+                     labels={"action": "", "customers": "Customers"})
+        show(style_bars(fig), 340, caption="Includes the customers the model learned from, so it looks better than "
+                                           "reality. The fair check is on the right.")
+    with right:
+        check = data.model_metrics("action_check.json")
+        if check:
+            rows = [{"action": a, "grade": g, "pct": v}
+                    for a, grades in check["actual_grade_pct"].items() for g, v in grades.items()]
+            long = pd.DataFrame(rows)
+            long["label"] = long["action"] + " (" + long["action"].map(
+                lambda a: f"{check['customers_per_action'].get(a, 0):,}") + ")"
+            order = [f"{a} ({check['customers_per_action'][a]:,})" for a in ACTION_ORDER
+                     if a in check["customers_per_action"]]
+            fig = px.bar(long, x="pct", y="label", color="grade", orientation="h", color_discrete_map=SCORE_COLORS,
+                         category_orders={"grade": SCORE_ORDER, "label": order},
+                         text=long["pct"].round(0).astype(int).astype(str) + "%",
+                         title=f"{check['unseen_customers']:,} unseen customers: real grade behind each action",
+                         labels={"pct": "% of customers", "label": ""})
+            fig.update_xaxes(range=[0, 100])
+            inc = check["actual_grade_pct"].get(ACTION_ORDER[0], {})
+            show(style_bars(fig), 340, caption=f"{inc.get('Good', 0) + inc.get('Standard', 0):.0f}% of the customers "
+                                               f"offered an increase really are Good or Standard; most of the monitor "
+                                               f"group is really Poor.")
 
     st.subheader("Segmentation: choosing the number of clusters")
     if seg:
@@ -522,9 +667,9 @@ def page_model():
     left, right = st.columns([2, 1])
     left.dataframe(counts.style.format({"rows": "{:,}"}), hide_index=True, width="stretch")
     with right:
-        st.metric("Decisions scored at (UTC)", str(ALL["scored_at"].iloc[0]).replace("T", " ").replace("+00:00", ""), border=True)
-        st.caption("Data flows raw → staging → analytics through the Airflow DAG `bank_credit_pipeline` "
-                   "(http://localhost:8080).")
+        st.metric("Actions scored at (UTC)", data.last_scored().replace("T", " ").replace("+00:00", ""), border=True)
+        st.caption("Data flows raw → staging → analytics through the Airflow DAGs `bank_credit_pipeline` and "
+                   "`score_new_data` (http://localhost:8080); `analytics.all_customers` joins existing and new customers.")
 
 
 # =====================================================================================
@@ -535,10 +680,9 @@ import os  # noqa: E402
 START = os.environ.get("DASHBOARD_START_PAGE", "overview")   # which page opens first
 PAGES = [
     (page_overview, "Overview", "🏠", "overview"),
-    (page_spending, "Spending & behaviour", "💳", "spending"),
     (page_decisions, "Credit decisions", "✅", "decisions"),
     (page_segments, "Segments & campaigns", "🎯", "segments"),
-    (page_model, "Model & pipeline", "⚙️", "model"),
+    (page_model, "Model & data", "⚙️", "model"),
 ]
 nav = st.navigation([st.Page(fn, title=title, icon=icon, url_path=path, default=(path == START))
                      for fn, title, icon, path in PAGES])

@@ -1,1 +1,1 @@
-"""Machine learning: credit-score model, decision layer and customer segmentation."""
+"""Machine learning: credit-score model, action rule and customer segmentation."""

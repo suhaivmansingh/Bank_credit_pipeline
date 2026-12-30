@@ -96,6 +96,12 @@ def clean(raw: DataFrame) -> DataFrame:
     df = df.withColumn("monthly_balance",
                        F.when(F.col("monthly_balance") < 0, None).otherwise(F.col("monthly_balance")))
 
+    # R3b — logically impossible values -> missing (EDA Section 3.6), BEFORE the customer
+    # statistics below. Otherwise, with few months per customer, a junk value can tie with
+    # the real one in the mode (e.g. loans -100, -100, 3, 3) and win the tie-break.
+    df = df.withColumn("age", F.when(F.col("age").between(0, 100), F.col("age")).otherwise(None))
+    df = df.withColumn("num_of_loan", F.when(F.col("num_of_loan") >= 0, F.col("num_of_loan")).otherwise(None))
+
     # R6 — month-varying counts outside the valid range -> missing
     # (done before the statistics below, so junk can't distort the customer medians)
     for c, (low, high) in VALID_RANGES.items():
@@ -154,9 +160,9 @@ def clean(raw: DataFrame) -> DataFrame:
     for c in INT_COLS:
         df = df.withColumn(c, F.round(F.col(c)).cast("int"))
 
-    # Column order: keys first, target last
+    # Column order: keys first, target last (new data to be scored has no target column)
     first = ["customer_id", "month", "month_num"]
-    last = ["credit_score"]
+    last = ["credit_score"] if "credit_score" in df.columns else []
     middle = [c for c in df.columns if c not in first + last]
     return df.select(*first, *middle, *last)
 

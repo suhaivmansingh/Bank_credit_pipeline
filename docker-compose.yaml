@@ -83,6 +83,8 @@ x-airflow-common:
     - ${AIRFLOW_PROJ_DIR:-.}/src:/opt/airflow/src
     - ${AIRFLOW_PROJ_DIR:-.}/data:/opt/airflow/data
     - ${AIRFLOW_PROJ_DIR:-.}/models:/opt/airflow/models
+    # ADDED: demo input files for the score_new_data DAG (committed to the repo)
+    - ${AIRFLOW_PROJ_DIR:-.}/samples:/opt/airflow/samples
   user: "${AIRFLOW_UID:-50000}:0"
   depends_on:
     &airflow-common-depends-on

@@ -4,7 +4,8 @@ SEGMENTATION — group customers with K-Means so each group can get its own camp
 Input:  analytics.customer_profile (12,500 customers, latest month)
 Output: analytics.customer_segments   one row per customer: segment, campaign, 2-D map position
         analytics.segment_profiles    one row per segment: size, typical values, credit mix
-        models/segmentation_model.joblib, models/segmentation_metrics.json
+        models/segmentation_model.joblib, models/segmentation_map.joblib (PCA for the map),
+        models/segmentation_metrics.json
 
 How K-Means works (in one paragraph):
   Each customer is a point in a space with one axis per feature. K-Means places K centre
@@ -41,12 +42,11 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
 from common.settings import MODELS_DIR
-from common.warehouse import get_hook
-from ml.features import load_table
 
 N_CLUSTERS = 4
 RANDOM_STATE = 42
 MODEL_PATH = MODELS_DIR / "segmentation_model.joblib"
+MAP_PATH = MODELS_DIR / "segmentation_map.joblib"         # saved PCA: puts new customers on the same map
 METRICS_PATH = MODELS_DIR / "segmentation_metrics.json"
 
 MONEY_COLS = ["annual_income", "monthly_balance", "amount_invested_monthly",
@@ -107,7 +107,29 @@ def name_segments(profile_medians: pd.DataFrame) -> dict:
     return names
 
 
+def assign_segment(df: pd.DataFrame) -> pd.DataFrame:
+    """Place customers (e.g. new applicants) into the saved segments.
+    Uses the trained K-Means model: each customer goes to the nearest segment centre.
+    Returns segment_name, segment_description, recommended_campaign and the 2-D map position per row."""
+    model = joblib.load(MODEL_PATH)
+    names = {int(k): v for k, v in json.loads(METRICS_PATH.read_text())["cluster_names"].items()}
+    labels = model.predict(df[SEGMENT_FEATURES])
+    out = pd.DataFrame({"segment_name": [names.get(int(c), f"Segment {c}") for c in labels]}, index=df.index)
+    out["segment_description"] = out["segment_name"].map(lambda n: CAMPAIGNS.get(n, ("", ""))[0])
+    out["recommended_campaign"] = out["segment_name"].map(lambda n: CAMPAIGNS.get(n, ("", "General offer"))[1])
+    out.loc[df["age"] < 18, "recommended_campaign"] = MINOR_CAMPAIGN          # business override
+    if MAP_PATH.exists():
+        coords = joblib.load(MAP_PATH).transform(model.named_steps["prep"].transform(df[SEGMENT_FEATURES]))
+        out["map_x"], out["map_y"] = coords[:, 0].round(4), coords[:, 1].round(4)
+    return out
+
+
 def segment_customers() -> dict:
+    # Airflow-dependent imports here (not at the top) so assign_segment() also works
+    # in the dashboard container, which has no Airflow installed.
+    from common.warehouse import get_hook
+    from ml.features import load_table
+
     profile = load_table("analytics.customer_profile")
     X = profile[SEGMENT_FEATURES]
     print(f"Segmenting {len(profile):,} customers on {len(SEGMENT_FEATURES)} features")
@@ -127,7 +149,8 @@ def segment_customers() -> dict:
 
     # 2-D map for the dashboard: PCA squeezes the 12 scaled features into 2 axes
     # that keep as much of the spread as possible (only for plotting).
-    coords = PCA(n_components=2, random_state=RANDOM_STATE).fit_transform(X_scaled)
+    pca = PCA(n_components=2, random_state=RANDOM_STATE).fit(X_scaled)
+    coords = pca.transform(X_scaled)
 
     seg = pd.DataFrame({
         "customer_id": profile["customer_id"],
@@ -157,6 +180,7 @@ def segment_customers() -> dict:
     # Save model + evidence
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     joblib.dump(model, MODEL_PATH)
+    joblib.dump(pca, MAP_PATH)
     METRICS_PATH.write_text(json.dumps({
         "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "n_clusters": N_CLUSTERS, "silhouette": round(silhouette, 4),

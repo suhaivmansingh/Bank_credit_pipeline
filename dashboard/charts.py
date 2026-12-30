@@ -19,8 +19,9 @@ SEGMENT_ORDER = ["Stretched Borrowers", "Everyday Earners", "Affluent Achievers"
 SEGMENT_COLORS = dict(zip(SEGMENT_ORDER, [BLUE, ORANGE, AQUA, YELLOW]))
 SEGMENT_SYMBOLS = dict(zip(SEGMENT_ORDER, ["circle", "square", "diamond", "triangle-up"]))  # 2nd cue besides colour
 
-DECISION_ORDER = ["Approve", "Approve (reduced limit)", "Manual review", "Reject", "Not eligible (under 18)"]
-TIER_ORDER = ["A", "B", "C", "D"]
+ACTION_ORDER = ["Eligible for limit increase", "Keep current limit", "No increase, monitor", "Not eligible (under 18)",
+                "Not scored: data needs fixing"]
+ACTION_COLORS = dict(zip(ACTION_ORDER, [AQUA, BLUE, ORANGE, "#999999", "#c9ced6"]))
 
 pio.templates["bank"] = go.layout.Template(layout=dict(
     font=dict(family="Inter, Segoe UI, sans-serif", size=13, color=TEXT),
