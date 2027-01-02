@@ -79,6 +79,25 @@ CARD_CSS = """
       background: #ffffff;
       box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05);
   }
+
+  /* ---- Responsive layout: rows WRAP instead of squeezing ---------------------------
+     Streamlit puts columns side by side at any width. On a laptop that makes charts
+     too narrow to read, so columns may wrap onto the next line:
+       - a column holding a chart or table needs at least 400px: two charts per row on a
+         laptop, up to three on a large screen, one per row on anything narrower;
+       - any other column (KPI cards, inputs) needs at least 170px. */
+  [data-testid="stHorizontalBlock"] { flex-wrap: wrap !important; row-gap: 1rem; }
+  [data-testid="stColumn"] { min-width: 170px !important; flex: 1 1 170px !important; }
+  [data-testid="stColumn"]:has([data-testid="stPlotlyChart"]),
+  [data-testid="stColumn"]:has([data-testid="stDataFrame"]) {
+      min-width: min(100%, 400px) !important; flex: 1 1 400px !important;
+  }
+  /* KPI labels wrap onto two lines instead of being cut off with "…" */
+  [data-testid="stMetricLabel"], [data-testid="stMetricLabel"] * {
+      white-space: normal !important; overflow: visible !important; text-overflow: clip !important;
+  }
+  /* A narrower sidebar leaves more room for the charts on small screens */
+  [data-testid="stSidebar"] { min-width: 250px !important; max-width: 270px !important; }
 </style>
 """
 
@@ -101,7 +120,7 @@ def show(fig, height=380, caption=None):
     with card():
         if title:
             st.markdown(f"**{title}**")
-        st.plotly_chart(fig, width="stretch", config={"displaylogo": False})
+        st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})   # no toolbar over the legend
         if caption:
             st.caption(caption)
 
@@ -169,7 +188,7 @@ def page_overview():
         return
 
     types = DF["customer_type"].value_counts()
-    c = st.columns(6)
+    c = st.columns(3) + st.columns(3)                   # 2 rows of 3: readable on a laptop too
     c[0].metric("Customers", fmt(len(DF)), border=True)
     c[1].metric("Median annual income", fmt(DF["annual_income"].median(), "$"), border=True)
     c[2].metric("Median outstanding debt", fmt(DF["outstanding_debt"].median(), "$"), border=True)
@@ -397,7 +416,7 @@ def page_decisions():
 
     counts = DF["action"].value_counts()
     shown = ACTION_ORDER if counts.get(ACTION_ORDER[4], 0) else ACTION_ORDER[:4]
-    c = st.columns(len(shown))
+    c = st.columns(3) + st.columns(3)                   # at most 3 cards per row
     for i, a in enumerate(shown):
         c[i].metric(a, fmt(counts.get(a, 0)), border=True)
 
@@ -407,8 +426,8 @@ def page_decisions():
         groups = np.select(
             [scored["age"] < 18, (scored["predicted_score"] == "Good") & (scored["p_good"] >= 0.70),
              scored["predicted_score"] == "Good", scored["predicted_score"] == "Standard"],
-            ["Under 18", "Good ≥ 70%", "Good < 70%", "Standard"], default="Poor")
-        order = ["Good ≥ 70%", "Good < 70%", "Standard", "Poor", "Under 18"]
+            ["Under 18", "Good<br>≥ 70%", "Good<br>< 70%", "Standard"], default="Poor")
+        order = ["Good<br>≥ 70%", "Good<br>< 70%", "Standard", "Poor", "Under 18"]
         rule = (pd.DataFrame({"prediction": groups, "action": scored["action"].values})
                 .value_counts().reset_index(name="customers"))
         fig = px.bar(rule, x="prediction", y="customers", color="action", text="customers",
@@ -473,7 +492,7 @@ def page_segments():
 
     profiles = data.segment_profiles().set_index("segment_name")      # typical values, learned in training
     sizes = DF["segment_name"].value_counts()                           # live counts incl. new customers
-    cols = st.columns(len(SEGMENT_ORDER))
+    cols = st.columns(2) + st.columns(2)                # 2 x 2 segment cards
     for col, seg in zip(cols, SEGMENT_ORDER):
         if seg not in profiles.index:
             continue
@@ -568,8 +587,10 @@ def page_model():
         c[1].metric("Quarantined rows", fmt(len(rejects)))
         c[2].metric("Learned from", "No")
         st.markdown("New customers have no real grade, so the models are only **applied** to them. Rows that "
-                    "can't be repaired, or with an ID that already exists, are quarantined. What to fix:")
-        if not issues.empty:
+                    "can't be repaired, or with an ID that already exists, are quarantined (details below).")
+    if not issues.empty:
+        with card():
+            st.markdown("**Quarantined new-customer rows: what to fix**")
             st.dataframe(issues[["customer_id", "month", "field", "value_in_file", "problem", "how_to_fix"]],
                          hide_index=True, width="stretch",
                          column_config={"value_in_file": "Value in file", "how_to_fix": "How to fix"})
@@ -620,10 +641,12 @@ def page_model():
         mix = pd.crosstab(existing["action"], existing["credit_score"]).reindex(
             index=[a for a in ACTION_ORDER if a in set(existing["action"])], columns=SCORE_ORDER, fill_value=0)
         long = mix.reset_index().melt(id_vars="action", var_name="credit_score", value_name="customers")
-        fig = px.bar(long, x="action", y="customers", color="credit_score", color_discrete_map=SCORE_COLORS,
+        fig = px.bar(long, x="customers", y="action", orientation="h", color="credit_score",
+                     color_discrete_map=SCORE_COLORS, text="customers",
                      category_orders={"credit_score": SCORE_ORDER, "action": ACTION_ORDER},
                      title="All existing customers: real grade behind each action",
                      labels={"action": "", "customers": "Customers"})
+        fig.update_traces(texttemplate="%{text:,}")
         show(style_bars(fig), 340, caption="Includes the customers the model learned from, so it looks better than "
                                            "reality. The fair check is on the right.")
     with right:

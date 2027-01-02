@@ -30,3 +30,6 @@ headless = true                # don't try to open a browser inside the containe
 
 [browser]
 gatherUsageStats = false
+
+[client]
+toolbarMode = "viewer"         # no "Deploy" button or developer menu: this is a dashboard for viewers

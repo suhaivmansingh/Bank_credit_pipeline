@@ -39,6 +39,21 @@ pio.templates.default = "bank"
 
 
 def style_bars(fig):
-    """Thin white gaps between bars/segments and rounded-feeling, readable bars."""
-    fig.update_traces(marker_line_color="white", marker_line_width=2, selector=dict(type="bar"))
+    """Thin white gaps between bars/segments, and bar labels that stay readable on small screens:
+    always horizontal (never rotated to fit a narrow bar); outside the bar for simple bar charts,
+    centred inside the segments for stacked ones."""
+    fig.update_traces(marker_line_color="white", marker_line_width=2, textangle=0, selector=dict(type="bar"))
+    bars = [t for t in fig.data if t.type == "bar"]
+    stacked = (fig.layout.barmode in ("stack", "relative", None) and len(bars) > 1
+               and any(len(t.x if t.orientation != "h" else t.y) > 1 for t in bars))
+    if stacked:
+        fig.update_traces(textposition="inside", insidetextanchor="middle", selector=dict(type="bar"))
+    else:
+        fig.update_traces(textposition="outside", cliponaxis=False, selector=dict(type="bar"))
+        # leave 15% headroom so the outside labels never run off the chart
+        horizontal = any(t.orientation == "h" for t in bars)
+        values = [v for t in bars for v in (t.x if horizontal else t.y) if isinstance(v, (int, float))]
+        if values and min(values) >= 0 and any(t.text is not None or t.texttemplate for t in bars):
+            (fig.update_xaxes if horizontal else fig.update_yaxes)(range=[0, max(values) * 1.15])
+    fig.update_layout(uniformtext=dict(minsize=10, mode="hide"))   # hide a label rather than shrink it
     return fig
